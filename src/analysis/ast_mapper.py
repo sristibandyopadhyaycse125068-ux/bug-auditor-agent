@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import shutil
@@ -10,7 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from tree_sitter_language_pack import get_parser
+from tree_sitter import Parser
+from tree_sitter_language_pack import get_language
 
 IGNORED_DIRS = {
     ".git",
@@ -104,22 +106,45 @@ class CodebaseIndex:
     def __init__(self, repo_path: Path, db_path: Optional[Path] = None) -> None:
         self.repo_path = repo_path.resolve()
         self.db_path = db_path
+        if db_path:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(
             str(db_path) if db_path else ":memory:",
             check_same_thread=False,
         )
         self.conn.row_factory = sqlite3.Row
-        self._init_schema()
         self.indexed_files: List[str] = []
         self.languages_detected: Dict[str, int] = {}
+        if not (db_path and db_path.is_file() and db_path.stat().st_size > 0):
+            self._init_schema()
+
+    def load_from_cache(self) -> bool:
+        """Load indexed metadata from an existing SQLite cache DB if valid."""
+        try:
+            cur = self.conn.cursor()
+            rows = cur.execute("SELECT key, value FROM metadata").fetchall()
+            meta = {r["key"]: r["value"] for r in rows}
+            if "indexed_files" not in meta or "languages_detected" not in meta:
+                return False
+            self.indexed_files = json.loads(meta["indexed_files"])
+            self.languages_detected = json.loads(meta["languages_detected"])
+            return True
+        except Exception:
+            return False
 
     def _init_schema(self) -> None:
         cur = self.conn.cursor()
         cur.executescript(
             """
+            DROP TABLE IF EXISTS metadata;
             DROP TABLE IF EXISTS symbols;
             DROP TABLE IF EXISTS calls;
             DROP TABLE IF EXISTS imports;
+
+            CREATE TABLE metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
 
             CREATE TABLE symbols (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,6 +213,15 @@ class CodebaseIndex:
                 except Exception:
                     continue
 
+        cur = self.conn.cursor()
+        cur.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            ("indexed_files", json.dumps(self.indexed_files)),
+        )
+        cur.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            ("languages_detected", json.dumps(self.languages_detected)),
+        )
         self.conn.commit()
         return self.stats()
 
@@ -207,7 +241,8 @@ class CodebaseIndex:
         }
 
     def _index_file(self, rel_path: str, lang: str, source_bytes: bytes) -> None:
-        parser = get_parser(lang)  # type: ignore[arg-type]
+        parser = Parser()
+        parser.language = get_language(lang)  # type: ignore[arg-type]
         tree = parser.parse(source_bytes)
         source_text = source_bytes.decode("utf-8", errors="replace")
         lines = source_text.splitlines()

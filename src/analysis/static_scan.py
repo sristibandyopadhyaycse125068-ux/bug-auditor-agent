@@ -4,7 +4,8 @@ import json
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -169,17 +170,57 @@ def run_semgrep_scan(repo_path: Path) -> List[StaticFinding]:
     return findings
 
 
-def run_static_triage(repo_path: Path) -> Dict[str, Any]:
-    """Execute available static scanners (Ruff + Semgrep) and return findings + tool metadata."""
-    ruff_findings = run_ruff_scan(repo_path)
-    semgrep_findings = run_semgrep_scan(repo_path)
+def run_static_triage(
+    repo_path: Path, cache_file: Optional[Path] = None
+) -> Dict[str, Any]:
+    """
+    Execute Ruff and Semgrep concurrently (or return cached findings for an unchanged
+    commit hash) and return findings + tool metadata.
+    """
+    if cache_file is not None and cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8", errors="replace"))
+            findings = [StaticFinding(**item) for item in cached.get("findings", [])]
+            return {
+                "findings": findings,
+                "ruff_count": int(cached.get("ruff_count", 0)),
+                "semgrep_count": int(cached.get("semgrep_count", 0)),
+                "semgrep_available": shutil.which("semgrep") is not None,
+                "cached": True,
+            }
+        except Exception:
+            pass
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_ruff = pool.submit(run_ruff_scan, repo_path)
+        f_semgrep = pool.submit(run_semgrep_scan, repo_path)
+        ruff_findings = f_ruff.result()
+        semgrep_findings = f_semgrep.result()
+
     all_findings = ruff_findings + semgrep_findings
-    return {
+    payload = {
         "findings": all_findings,
         "ruff_count": len(ruff_findings),
         "semgrep_count": len(semgrep_findings),
         "semgrep_available": shutil.which("semgrep") is not None,
+        "cached": False,
     }
+    if cache_file is not None:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "ruff_count": payload["ruff_count"],
+                        "semgrep_count": payload["semgrep_count"],
+                        "findings": [asdict(f) for f in all_findings],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    return payload
 
 
 def rank_target_files(
