@@ -397,7 +397,7 @@ class AutoBootstrapper:
         )
 
         service_ctx: Optional[ServiceNetworkContext] = None
-        if plan.services:
+        if plan.services and not self.docker.is_local_fallback_active():
             service_ctx = self.docker.start_service_network(
                 run_id=run_id,
                 services=plan.services,

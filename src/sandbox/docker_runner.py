@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -14,6 +20,8 @@ from docker.errors import APIError, DockerException, ImageNotFound
 from src.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
+
+LOCAL_FALLBACK_IMAGE = "local-temp-fallback"
 
 FORBIDDEN_SECRET_ENV_EXACT = {
     "GOOGLE_API_KEY",
@@ -33,7 +41,7 @@ FORBIDDEN_SECRET_ENV_EXACT = {
 }
 
 FORBIDDEN_SECRET_ENV_RE = re.compile(
-    r"(?:^|_)(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|PRIVATE_KEY)$",
+    r"(?:^|_)(?:API_KEY|SECRET|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|PRIVATE_KEY)$",
     re.IGNORECASE,
 )
 
@@ -114,8 +122,25 @@ class DockerRunner:
         except Exception:
             return False
 
+    def is_sandbox_image_present(self) -> bool:
+        """Return True if the configured sandbox Docker image is built locally."""
+        try:
+            client = docker.from_env()
+            client.images.get(self.settings.sandbox_image)
+            return True
+        except Exception:
+            return False
+
+    def is_local_fallback_active(self) -> bool:
+        """Return True when Docker is offline AND `ALLOW_LOCAL_SANDBOX_FALLBACK=true`."""
+        return (not self.is_daemon_available()) and bool(
+            self.settings.allow_local_sandbox_fallback
+        )
+
     def ensure_base_image(self) -> str:
         """Build `bug-auditor-sandbox:latest` from `docker/Sandbox.Dockerfile` if missing."""
+        if self.is_local_fallback_active():
+            return LOCAL_FALLBACK_IMAGE
         client = self.get_client()
         image_tag = self.settings.sandbox_image
         try:
@@ -146,6 +171,8 @@ class DockerRunner:
         then commit it into an audit-specific image (`bug-auditor-run:<run_id>`).
         All subsequent test runs use that committed image with `--network none` or an internal bridge.
         """
+        if self.is_local_fallback_active():
+            return LOCAL_FALLBACK_IMAGE, []
         base_image = self.ensure_base_image()
         client = self.get_client()
         timeout = timeout_seconds or self.settings.sandbox_bootstrap_timeout_seconds
@@ -363,13 +390,17 @@ class DockerRunner:
         network_name: Optional[str] = None,
     ) -> SandboxCommandResult:
         """
-        Execute a command inside a fresh ephemeral container with:
-        - `network_mode="none"` (or internal bridge `network=network_name` when companion services are active)
-        - non-root `auditor` user
-        - `2g` RAM limit & `1.0` CPU quota
-        - zero host secret env vars (`sanitize_sandbox_env`)
-        - hard timeout watchdog that kills and removes hung containers
+        Execute a command inside a fresh ephemeral container (or local temp-dir
+        subprocess fallback when Docker is offline and `ALLOW_LOCAL_SANDBOX_FALLBACK=true`).
         """
+        if image_tag == LOCAL_FALLBACK_IMAGE or self.is_local_fallback_active():
+            return self._run_local_fallback(
+                repo_path=repo_path,
+                command=command,
+                timeout_seconds=timeout_seconds,
+                extra_env=extra_env,
+            )
+
         client = self.get_client()
         timeout = timeout_seconds or self.settings.sandbox_timeout_seconds
         abs_repo = str(repo_path.resolve())
@@ -455,6 +486,102 @@ class DockerRunner:
             timed_out=timed_out,
             duration_seconds=duration,
         )
+
+    def _run_local_fallback(
+        self,
+        repo_path: Path,
+        command: str,
+        timeout_seconds: Optional[int] = None,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> SandboxCommandResult:
+        """
+        Execute a command inside a temporary isolated working directory using Python
+        `subprocess` with stripped API-key secrets and strict timeout enforcement.
+        Only used when Docker is offline and `ALLOW_LOCAL_SANDBOX_FALLBACK=true`.
+        """
+        timeout = timeout_seconds or self.settings.sandbox_timeout_seconds
+        src_root = repo_path.resolve()
+        # Reuse existing isolated temp workspaces (e.g. `audit_verify_*`) to avoid redundant copying
+        already_isolated = "audit_verify_" in str(src_root) or "audit_local_" in str(src_root)
+        tmp_dir: Optional[Path] = None
+        if already_isolated:
+            work_dir = src_root
+        else:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="audit_local_sandbox_"))
+            work_dir = tmp_dir / "workspace"
+        start = time.monotonic()
+
+        try:
+            if not already_isolated:
+                shutil.copytree(
+                    src_root,
+                    work_dir,
+                    ignore=shutil.ignore_patterns(
+                        ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".env", ".env.*"
+                    ),
+                )
+            base_env = sanitize_sandbox_env(dict(os.environ))
+            base_env["PYTHONPATH"] = str(work_dir)
+            base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            base_env["CI"] = "true"
+            if extra_env:
+                base_env.update(sanitize_sandbox_env(extra_env))
+
+            has_shell_ops = any(op in command for op in ("&&", "||", "|", ";", ">", "<"))
+            stripped = command.strip()
+            if not has_shell_ops:
+                parts = shlex.split(stripped, posix=(os.name != "nt"))
+                if parts and parts[0] in ("python", "python3"):
+                    parts[0] = sys.executable
+                run_target: object = parts
+                use_shell = False
+            else:
+                if stripped.startswith("python "):
+                    stripped = f'"{sys.executable}" ' + stripped[len("python ") :]
+                elif stripped.startswith("python3 "):
+                    stripped = f'"{sys.executable}" ' + stripped[len("python3 ") :]
+                run_target = stripped
+                use_shell = True
+
+            try:
+                proc = subprocess.run(
+                    run_target,  # type: ignore[arg-type]
+                    cwd=str(work_dir),
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=float(timeout),
+                    shell=use_shell,
+                    check=False,
+                )
+                exit_code = proc.returncode
+                stdout = proc.stdout or ""
+                stderr = proc.stderr or ""
+                timed_out = False
+            except subprocess.TimeoutExpired as exc:
+                exit_code = 124
+                stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+                stderr = f"Local fallback command timed out after {timeout}s."
+                timed_out = True
+
+            # Sync coverage artifacts generated during trace back to `src_root`
+            if not already_isolated:
+                for artifact in (".coverage", ".audit_repro_cov.json", ".audit_pass_cov.json"):
+                    art_src = work_dir / artifact
+                    if art_src.is_file():
+                        shutil.copy2(art_src, src_root / artifact)
+
+            return SandboxCommandResult(
+                command=command,
+                exit_code=exit_code,
+                stdout=stdout[-24000:],
+                stderr=stderr[-8000:],
+                timed_out=timed_out,
+                duration_seconds=round(time.monotonic() - start, 3),
+            )
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def _exec_with_timeout(
         self, container: object, command: str, timeout_seconds: int

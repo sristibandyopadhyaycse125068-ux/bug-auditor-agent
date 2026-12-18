@@ -53,13 +53,19 @@ class ExecutionTracer:
         pass_cov_rel = ".audit_pass_cov.json"
 
         try:
-            # 1. Trace failing reproduction test
+            for artifact in (root / ".coverage", root / repro_cov_rel, root / pass_cov_rel):
+                try:
+                    if artifact.exists():
+                        artifact.unlink()
+                except OSError:
+                    pass
+
+            # 1. Trace failing reproduction test (single cross-platform Python driver)
             fail_cmd = (
-                f"rm -f .coverage {repro_cov_rel} && "
-                f"python -m coverage run --source=. -m pytest {repro_test_relpath} -v --tb=short ; "
-                f"TEST_EC=$?; "
-                f"python -m coverage json -o {repro_cov_rel} >/dev/null 2>&1 || true; "
-                f"exit $TEST_EC"
+                "python -c \"import subprocess, sys; "
+                f"ec = subprocess.call([sys.executable, '-m', 'coverage', 'run', '--source=.', '-m', 'pytest', '{repro_test_relpath}', '-v', '--tb=short']); "
+                f"subprocess.call([sys.executable, '-m', 'coverage', 'json', '-o', '{repro_cov_rel}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                "sys.exit(ec)\""
             )
             fail_res = self.docker.run_offline_command(
                 image_tag=audit_image,
@@ -74,11 +80,14 @@ class ExecutionTracer:
             # 2. Trace sample of passing baseline tests (for spectrum subtraction)
             passing_cov: Dict[str, Set[int]] = {}
             if passing_baseline_tests:
-                sample_targets = " ".join(passing_baseline_tests[:15])
+                cov_file = root / ".coverage"
+                if cov_file.exists():
+                    cov_file.unlink()
+                sample_args = ", ".join(repr(t) for t in passing_baseline_tests[:15])
                 pass_cmd = (
-                    f"rm -f .coverage {pass_cov_rel} && "
-                    f"python -m coverage run --source=. -m pytest {sample_targets} -q ; "
-                    f"python -m coverage json -o {pass_cov_rel} >/dev/null 2>&1 || true"
+                    "python -c \"import subprocess, sys; "
+                    f"subprocess.call([sys.executable, '-m', 'coverage', 'run', '--source=.', '-m', 'pytest', {sample_args}, '-q']); "
+                    f"subprocess.call([sys.executable, '-m', 'coverage', 'json', '-o', '{pass_cov_rel}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\""
                 )
                 self.docker.run_offline_command(
                     image_tag=audit_image,
@@ -178,7 +187,9 @@ def _load_coverage_json(json_path: Path, repro_test_relpath: str) -> Dict[str, S
     out: Dict[str, Set[int]] = {}
     for raw_file, info in files_obj.items():
         rel = str(raw_file).replace("\\", "/").lstrip("./")
-        if rel.startswith("workspace/"):
+        if "/workspace/" in rel:
+            rel = rel.split("/workspace/", 1)[1]
+        elif rel.startswith("workspace/"):
             rel = rel[len("workspace/") :]
         if rel == repro_test_relpath or rel.startswith(("tests/", "test_")):
             continue
@@ -194,10 +205,12 @@ def _extract_traceback_frames(output: str, repro_test_relpath: str) -> List[tupl
     pattern = re.compile(r"([A-Za-z0-9_./\\-]+\.py):(\d+):")
     for m in pattern.finditer(output):
         raw = m.group(1).replace("\\", "/").lstrip("./")
-        if raw.startswith("workspace/"):
+        if "/workspace/" in raw:
+            raw = raw.split("/workspace/", 1)[1]
+        elif raw.startswith("workspace/"):
             raw = raw[len("workspace/") :]
-        if raw.startswith("/"):
-            # Skip site-packages / stdlib frames
+        if raw.startswith("/") or (len(raw) > 1 and raw[1] == ":"):
+            # Skip site-packages / stdlib absolute frames
             continue
         if raw == repro_test_relpath:
             continue
