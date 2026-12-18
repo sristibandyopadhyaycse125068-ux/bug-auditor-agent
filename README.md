@@ -1,9 +1,15 @@
-# Autonomous Repository Bug-Auditor & Verified Patch Agent
+# BugAuditor — Local Model-Assisted Repository Bug-Auditor & Patch Verifier
 
-An autonomous, neuro-symbolic bug-hunting and verified-patching platform built with **LangGraph**, **Dual-Model Gemini Routing**, **Tree-sitter**, **Coverage Spectrum Fault Localization (SBFL)**, **unidiff Anti-Cheating Gates**, and **Network-Isolated Docker Sandboxes**, paired with a real-time **React + Vite + Tailwind CSS** dashboard.
+A **local, model-assisted repository auditing prototype** built with **LangGraph**, **Dual-Model Gemini Routing**, **Tree-sitter**, **Coverage Spectrum Fault Localization (SBFL)**, **unidiff Anti-Cheating Gates**, and **Docker Sandbox Isolation**, paired with a **React + Vite + Tailwind CSS** dashboard.
 
-> **Why Closed-Loop Verification Beats Standard AI Coding Assistants:**  
-> Standard coding assistants guess bugs from raw text, hallucinate fixes, or silently pass by weakening tests. This system enforces a **Fail-First, Bi-Directionally Verified Proof Loop**: every reported bug is proven to fail on unmodified code via a public entry point, localized via execution-coverage spectra, patched cleanly without touching tests or linter suppressions, verified in an offline Docker sandbox (`Before: FAIL -> After: PASS -> Suite: PASS -> Reverse Check: FAIL`), and approved by an independent **Diff Critic** before reaching your dashboard.
+> **Verification Guarantee:**  
+> A candidate patch is labeled **verified** *only* when all 6 deterministic & model-reviewed gates pass:  
+> 1. **Fail-First Reproduction** (`Before Patch: FAIL`)  
+> 2. **After-Patch Execution** (`After Patch: PASS`)  
+> 3. **Baseline Regression Suite** (`Existing Suite: PASS`)  
+> 4. **Reverse Check** (`Reverse Check: FAIL` after reverting source patch)  
+> 5. **Deterministic `unidiff` Anti-Cheating Gate** (no test edits, skips, linter suppressions, or bare `except: pass`)  
+> 6. **Second-Model Diff Critic Review** (rejects symptom band-aids and missing sibling edge cases)
 
 ---
 
@@ -24,7 +30,7 @@ flowchart LR
 
     subgraph S2["Stage 2: Audit & Reproduce"]
         direction TB
-        SCOUT["Fast Scout Model (gemini-2.5-flash): Select <=150-line Windows"] --> AUD["Bug-Auditor (gemini-2.5-pro): Hypothesis + test_audit_repro.py"]
+        SCOUT["Fast Scout Model (gemini-3.5-flash-lite): Select <=150-line Windows"] --> AUD["Bug-Auditor (gemini-3.8-flash): Hypothesis + test_audit_repro.py"]
         AUD --> GATE1{"Public Entry-Point & Fail-First Gate (Offline Docker)"}
     end
 
@@ -33,7 +39,7 @@ flowchart LR
 
     subgraph S3["Stage 3: Localize & Patch"]
         direction TB
-        SBFL["coverage.py SBFL Execution Tracer"] --> PATCH["Patch Synthesizer (gemini-2.5-pro) + Diff Deduplication"]
+        SBFL["coverage.py SBFL Execution Tracer"] --> PATCH["Patch Synthesizer (gemini-3.8-flash) + Diff Deduplication"]
     end
 
     S3 --> S4
@@ -41,7 +47,7 @@ flowchart LR
     subgraph S4["Stage 4: Verify & Judge (max_retries=3)"]
         direction TB
         UNI["unidiff Anti-Cheating Gate"] --> BIDIR["4-Step Bi-Directional Docker Check (--network none)"]
-        BIDIR --> CRITIC["Second-Model Diff Critic (gemini-2.5-pro, temp=0)"]
+        BIDIR --> CRITIC["Second-Model Diff Critic (gemini-3.8-flash, temp=0)"]
     end
 
     CRITIC -- "Rejected (Retry < 3)" --> S3
@@ -82,7 +88,7 @@ flowchart LR
 | **3. Context Window Overload** | Dumping multi-thousand-line files degrades reasoning and loses cross-file caller context. | `src/analysis/ast_mapper.py`: **Tree-sitter** SQLite AST/call-graph index (`CodebaseIndex`), `rg` wrapper (`search_code`), and `read_file_window` hard-capped at **150 lines** per call. |
 | **4. Symptom Patching** | Agents add local `if x is None: return None` band-aids instead of fixing upstream root causes or sibling branches. | `src/sandbox/tracer.py` & `src/agent/prompts.py`: `coverage.py` **Spectrum-Based Fault Localization (SBFL)** feeds exclusive failing lines to the Patcher, followed by an independent **Second-Model Diff Critic**. |
 | **5. Unfamiliar Repo Environments** | Target repositories fail on missing dependencies or pre-existing broken tests get blamed on the patch. | `src/sandbox/bootstrapper.py`: Parses `pyproject.toml`, `requirements.txt`, `package.json`, `Dockerfile`, and `.github/workflows/*.yml` to auto-install deps and snapshot a **Baseline Health Check**. |
-| **6. Untrusted Code Security Risks** | Executing arbitrary third-party repositories and LLM-generated tests can exfiltrate secrets or exhaust host resources. | `docker/Sandbox.Dockerfile` & `src/sandbox/docker_runner.py`: Non-root `auditor` user (`uid=10001`), `--network none` during tests, `cap_drop=["ALL"]`, `no-new-privileges`, `2GB` RAM cap, `1` vCPU, and hard `60s` kill-watchdog. |
+| **6. Untrusted Code Security Risks** | Executing third-party repositories and model-generated tests can leak host secrets or exhaust host resources. | `docker/Sandbox.Dockerfile` & `src/sandbox/docker_runner.py`: Non-root `auditor` user (`uid=10001`), `--network none` (or `internal=True` service bridge) during tests, `cap_drop=["ALL"]`, `no-new-privileges`, `2GB` RAM cap, `45s` timeout, and `sanitize_sandbox_env` stripping `API_KEY`, `SECRET`, `SECRET_KEY`, `ACCESS_KEY`, `AUTH_TOKEN`, and `PRIVATE_KEY`. |
 
 ---
 
@@ -90,8 +96,8 @@ flowchart LR
 
 Configured in `src/agent/models.py` and `.env`:
 
-- **Fast Scout Model (`SCOUT_MODEL`, default `gemini-2.5-flash`)**: Low-latency, cost-effective model used strictly for triage—selecting up to 6 bounded 150-line file windows and ripgrep search queries per target file.
-- **Deep Reasoning Model (`REASONING_MODEL`, default `gemini-2.5-pro`)**: High-capability reasoning model dedicated to the three critical decision nodes:
+- **Fast Scout Model (`SCOUT_MODEL`, default `gemini-3.5-flash-lite`)**: Low-latency, cost-effective model used strictly for triage—selecting up to 6 bounded 150-line file windows and ripgrep search queries per target file.
+- **Deep Reasoning Model (`REASONING_MODEL`, default `gemini-3.8-flash`)**: High-capability reasoning model dedicated to the three critical decision nodes:
   1. **Bug-Auditor Agent**: Synthesizes concrete bug hypotheses and Fail-First `pytest` / `hypothesis` reproduction tests against public entry points.
   2. **Patch Synthesizer Agent**: Consumes SBFL execution spectra + bounded source windows to emit exact search/replace edits converted deterministically to `git diff`.
   3. **Diff Critic Agent (Zero-Temperature Reviewer)**: Independently audits the candidate `git diff` against the execution trace to catch symptom band-aids and missing sibling edge cases.
@@ -111,7 +117,7 @@ Beyond the 6 baseline verification gates, the agent includes second-order harden
 3. **Semantic "Wrong Spec" Logic Auditing (`src/analysis/ast_mapper.py`, `src/agent/prompts.py`):**
    - Indexes docstrings, inline contract comments (`invariant`, `requires`, `ensures`, `authorize`), FastAPI/Flask route decorators/schemas, OpenAPI definitions, and matching `README.md` sections so the Bug-Auditor explicitly catches silent wrong-return-value and authorization flaws that do not raise exceptions.
 4. **Indirect Prompt Injection & Secret Isolation (`src/agent/prompts.py`, `src/sandbox/docker_runner.py`):**
-   - Neutralizes closing tags and wraps all untrusted repository code, docstrings, `git log` messages, READMEs, and terminal logs inside `<untrusted_repo_data>` XML boundaries, while `sanitize_sandbox_env` strips all host API keys (`GOOGLE_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `*_API_KEY`, `*_SECRET`) from Docker container environments.
+   - Neutralizes closing tags and wraps all untrusted repository code, docstrings, `git log` messages, READMEs, and terminal logs inside `<untrusted_repo_data>` XML boundaries, while `sanitize_sandbox_env` strips host secret variables matching `API_KEY`, `SECRET`, `SECRET_KEY`, `ACCESS_KEY`, `AUTH_TOKEN`, and `PRIVATE_KEY` (including `GOOGLE_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) from sandbox environments.
 5. **Sequential Cumulative Patching (`src/agent/graph.py`, `src/api/server.py`):**
    - Commits each verified & Critic-approved fix sequentially onto `audit-verified-branch`, refreshing the AST index and baseline suite before hunting subsequent bugs so multi-bug patches never collide, and exposes both per-bug `.patch` downloads and a combined `GET /api/audits/{id}/bundle.patch` endpoint.
 6. **Global Token & Session Budget Tracker (`src/config.py`, `src/agent/models.py`, `src/api/server.py`, `frontend/`):**
@@ -124,7 +130,7 @@ Beyond the 6 baseline verification gates, the agent includes second-order harden
 | Layer | Technologies |
 | :--- | :--- |
 | **Backend & Streaming** | Python 3.10 / 3.12+, FastAPI, Uvicorn, `sse-starlette` (Server-Sent Events), Pydantic v2 |
-| **AI & Orchestration** | LangGraph (`StateGraph`), LangChain Core, `langchain-google-genai` (`gemini-2.5-flash` & `gemini-2.5-pro`) |
+| **AI & Orchestration** | LangGraph (`StateGraph`), LangChain Core, `langchain-google-genai` (`gemini-3.5-flash-lite` & `gemini-3.8-flash`) |
 | **Code Intelligence & Fuzzing** | `tree-sitter`, `tree-sitter-language-pack`, SQLite, `ripgrep` (`rg`), `GitPython`, `ruff`, `semgrep`, `hypothesis`, `coverage` |
 | **Sandboxing & Verification** | Docker SDK (`docker`), non-root `Sandbox.Dockerfile` (`python:3.12-slim` + Node 20), `unidiff`, `git apply` |
 | **Frontend Dashboard** | React 18, Vite 6, Tailwind CSS v4, Lucide Icons, native `EventSource` SSE client, `light-dark()` theme support |
@@ -182,9 +188,15 @@ bug-auditor-agent/
 ### Prerequisites
 - **Python 3.10+** (3.12+ recommended)
 - **Node.js 20+** and `npm`
-- **Docker Desktop** (running daemon for sandboxed execution)
+- **Docker with bridge networking / `iptables`** (Docker Desktop on Windows/macOS or `dockerd` on Linux) for full sandboxed audits. For local testing of **trusted repositories only**, you may set `ALLOW_LOCAL_SANDBOX_FALLBACK=true` in `.env` to run tests in temporary isolated directories via `subprocess`.
 - **Git** (and optionally [`ripgrep`](https://github.com/BurntSushi/ripgrep) `rg` on PATH; pure-Python regex fallback is included if `rg` is absent on host)
 - A **Google Gemini API Key** (`GOOGLE_API_KEY`)
+
+### Clean-Install Tree-Sitter Smoke Test
+After installing `requirements.txt`, verify `tree-sitter` and `tree-sitter-language-pack` compatibility locally:
+```bash
+python -m pytest tests/test_guardrails.py -k test_tree_sitter_index_smoke -v
+```
 
 ### 1. Configure Environment
 ```bash

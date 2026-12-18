@@ -463,9 +463,146 @@ def test_semantic_spec_extraction_flakiness_budget_and_sequential_branch(tmp_pat
         )
 
 
+def test_local_sandbox_fallback_and_tracer(tmp_path: Path):
+    """Verify local temp-dir fallback executes pytest & coverage trace with stripped secrets."""
+    src_repo = tmp_path / "src_repo"
+    c1_sha, _ = _create_sample_git_repo(src_repo)
+    work_repo = tmp_path / "work_repo"
+    prepare_target_repository(str(src_repo), work_repo, commit_hash=c1_sha)
+
+    runner = DockerRunner(Settings(allow_local_sandbox_fallback=True))
+    env_check = runner.run_offline_command(
+        image_tag="local-temp-fallback",
+        repo_path=work_repo,
+        command="python -c \"import os; print(','.join(sorted(k for k in os.environ if 'API_KEY' in k)))\"",
+        extra_env={"GEMINI_API_KEY": "secret-1", "OPENAI_API_KEY": "secret-2"},
+    )
+    assert env_check.exit_code == 0
+    assert "GEMINI_API_KEY" not in env_check.stdout
+    assert "OPENAI_API_KEY" not in env_check.stdout
+
+    # Verify ExecutionTracer collects coverage trace in local temp-dir fallback
+    from src.sandbox.tracer import ExecutionTracer
+
+    repro_rel = "test_audit_repro.py"
+    (work_repo / repro_rel).write_text(
+        "import pytest\nfrom calculator import divide_discount\n\n"
+        "def test_zero():\n    with pytest.raises(ZeroDivisionError):\n        divide_discount(10.0, 0)\n",
+        encoding="utf-8",
+    )
+    # Use a passing assertion failure (exit 1) so SBFL captures suspicious lines
+    (work_repo / repro_rel).write_text(
+        "import pytest\nfrom calculator import divide_discount\n\n"
+        "def test_zero():\n    with pytest.raises(ValueError):\n        divide_discount(10.0, 0)\n",
+        encoding="utf-8",
+    )
+    tracer = ExecutionTracer(runner)
+    trace = tracer.trace_failure(
+        audit_image="local-temp-fallback",
+        repo_path=work_repo,
+        repro_test_relpath=repro_rel,
+        passing_baseline_tests=["tests/test_calc.py::test_divide_positive"],
+    )
+    assert trace.exit_code == 1
+    assert len(trace.suspicious_locations) >= 1
+
+
+def test_transient_error_detection_and_caching(tmp_path: Path):
+    """Verify 503/429 transient error matcher, descriptions, cancel abort, and commit-hash caching."""
+    from src.agent.models import (
+        AuditCancelledError,
+        describe_transient_gemini_error,
+        is_transient_gemini_error,
+    )
+
+    err_503 = RuntimeError("503 UNAVAILABLE: high demand")
+    err_429 = RuntimeError("429 RESOURCE_EXHAUSTED")
+    assert is_transient_gemini_error(err_503) is True
+    assert is_transient_gemini_error(err_429) is True
+    assert is_transient_gemini_error(ValueError("Invalid syntax")) is False
+    assert describe_transient_gemini_error(err_503) == "503 UNAVAILABLE"
+    assert describe_transient_gemini_error(err_429) == "429 RESOURCE_EXHAUSTED"
+
+    router = ModelRouter(Settings(google_api_key="dummy-not-called"))
+    with pytest.raises(AuditCancelledError):
+        router.invoke_structured(
+            role="scout",
+            schema=ScoutTriagePlan,
+            messages=[("system", "sys"), ("human", "hi")],
+            is_cancelled=lambda: True,
+        )
+
+    src_repo = tmp_path / "src_repo"
+    c1_sha, _ = _create_sample_git_repo(src_repo)
+    work_repo = tmp_path / "work_repo"
+    prepare_target_repository(str(src_repo), work_repo, commit_hash=c1_sha)
+
+    db_file = tmp_path / "cache" / "ast.sqlite"
+    idx1 = CodebaseIndex(work_repo, db_path=db_file)
+    stats1 = idx1.build()
+    idx1.close()
+
+    idx2 = CodebaseIndex(work_repo, db_path=db_file)
+    assert idx2.load_from_cache() is True
+    assert idx2.stats()["symbols_indexed"] == stats1["symbols_indexed"]
+    idx2.close()
+
+    static_cache = tmp_path / "cache" / "static.json"
+    res1 = run_static_triage(work_repo, cache_file=static_cache)
+    assert res1["cached"] is False
+    res2 = run_static_triage(work_repo, cache_file=static_cache)
+    assert res2["cached"] is True
+    assert res2["ruff_count"] == res1["ruff_count"]
+
+
+def test_tree_sitter_index_smoke(tmp_path: Path):
+    """Smoke test confirming tree-sitter Parser + get_language indexes a Python file."""
+    (tmp_path / "sample.py").write_text(
+        "def compute_total(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    idx = CodebaseIndex(tmp_path)
+    stats = idx.build()
+    idx.close()
+    assert stats["files_indexed"] == 1
+    assert stats["symbols_indexed"] >= 1
+
+
+def test_sandbox_secret_filter_and_error_classification():
+    """Verify `_SECRET` stripping and Stage 2 exception classification."""
+    from docker.errors import DockerException
+    from git import InvalidGitRepositoryError
+
+    from src.agent.graph import classify_audit_error
+    from src.agent.models import AuditCancelledError, BudgetExceededError, ModelConfigurationError
+    from src.sandbox.docker_runner import SandboxUnavailableError
+
+    cleaned = sanitize_sandbox_env(
+        {
+            "SERVICE_SECRET": "hidden-1",
+            "SERVICE_SECRET_KEY": "hidden-2",
+            "MY_CUSTOM_API_KEY": "hidden-3",
+            "SERVICE_ACCESS_KEY": "hidden-4",
+            "APP_AUTH_TOKEN": "hidden-5",
+            "SIGNING_PRIVATE_KEY": "hidden-6",
+            "NORMAL_VALUE": "visible-ok",
+        }
+    )
+    assert cleaned == {"NORMAL_VALUE": "visible-ok"}
+
+    assert classify_audit_error(AuditCancelledError("stop")) == "cancelled"
+    assert classify_audit_error(BudgetExceededError("cap")) == "token_budget_stop"
+    assert classify_audit_error(SandboxUnavailableError("down")) == "infrastructure_error"
+    assert classify_audit_error(DockerException("pipe")) == "infrastructure_error"
+    assert classify_audit_error(ModelConfigurationError("no key")) == "model_error"
+    assert classify_audit_error(RuntimeError("503 UNAVAILABLE")) == "model_error"
+    assert classify_audit_error(InvalidGitRepositoryError("bad")) == "invalid_repo"
+    assert classify_audit_error(ValueError("unexpected AST node")) == "target_analysis_error"
+
+
 def test_docker_sandbox_isolation_live(tmp_path: Path):
     """Verify inside Docker sandbox: zero host API keys in `env` and network egress blocked."""
-    runner = DockerRunner()
+    runner = DockerRunner(Settings(allow_local_sandbox_fallback=False))
     image = runner.ensure_base_image()
     env_res = runner.run_offline_command(
         image_tag=image,
