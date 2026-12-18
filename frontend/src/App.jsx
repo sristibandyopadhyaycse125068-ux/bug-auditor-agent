@@ -74,7 +74,7 @@ export default function App() {
   const [recentAudits, setRecentAudits] = useState([]);
   const [tokenUsage, setTokenUsage] = useState({
     total_tokens: 0,
-    max_tokens: 150000,
+    max_tokens: 300000,
     percent_used: 0,
     scout_tokens: 0,
     reasoning_tokens: 0,
@@ -430,18 +430,19 @@ export default function App() {
           </div>
         </section>
 
-        {/* System Readiness Alert (only shown when Docker or API key missing) */}
-        {health && (!health.docker_available || !health.api_key_configured) && (
+        {/* System Readiness Alert */}
+        {health && (!health.api_key_configured || (!health.docker_available && !health.local_fallback_enabled)) && (
           <div
             role="alert"
             className="rounded-2xl border border-amber-200 bg-amber-50/90 px-5 py-3.5 text-xs text-amber-900 flex items-start gap-3"
           >
             <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-0.5">
-              {!health.docker_available && (
+              {!health.docker_available && !health.local_fallback_enabled && (
                 <p>
                   <strong>Docker daemon is offline.</strong> Start Docker Desktop before launching a
-                  sandboxed audit.
+                  sandboxed audit (or set <code>ALLOW_LOCAL_SANDBOX_FALLBACK=true</code> in{" "}
+                  <code>.env</code> for trusted local repos).
                 </p>
               )}
               {!health.api_key_configured && (
@@ -451,6 +452,20 @@ export default function App() {
                 </p>
               )}
             </div>
+          </div>
+        )}
+
+        {health && !health.docker_available && health.local_fallback_enabled && health.api_key_configured && (
+          <div
+            role="status"
+            className="rounded-2xl border border-indigo-200 bg-[#EEF0FC] px-5 py-3 text-xs text-[#2B2654] flex items-center gap-2.5"
+          >
+            <ShieldCheck className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
+            <span>
+              <strong>Local Temp-Dir Fallback Active:</strong> Docker is offline, so audits will run
+              in temporary isolated directories (<code>ALLOW_LOCAL_SANDBOX_FALLBACK=true</code>). Use
+              Docker for untrusted third-party repositories.
+            </span>
           </div>
         )}
 

@@ -50,7 +50,7 @@ class AuditRunRecord:
     commit_hash: Optional[str]
     max_bugs: int
     run_hypothesis: bool
-    max_session_tokens: int = 150_000
+    max_session_tokens: int = 300_000
     status: str = "queued"
     created_at: float = field(default_factory=time.time)
     finished_at: Optional[float] = None
@@ -125,6 +125,36 @@ class AuditRunRecord:
             except Exception:
                 pass
 
+    def is_cancelled(self) -> bool:
+        with self.lock:
+            return self.cancelled
+
+    def set_status(self, status: str) -> None:
+        with self.lock:
+            self.status = status
+
+    def set_error(self, error: str) -> None:
+        with self.lock:
+            self.error = error
+
+    def set_bundle_patch(self, bundle_patch: str) -> None:
+        with self.lock:
+            self.bundle_patch = bundle_patch
+
+    def set_token_usage(self, token_usage: Dict[str, Any]) -> None:
+        with self.lock:
+            self.token_usage = dict(token_usage)
+
+    def mark_finished(self) -> None:
+        with self.lock:
+            self.finished_at = time.time()
+
+    def finalize_active_stages(self) -> None:
+        with self.lock:
+            for st in self.stages:
+                if st.get("status") == "active":
+                    st["status"] = "completed"
+
     def get_bundle_patch_text(self) -> str:
         with self.lock:
             if self.bundle_patch.strip():
@@ -162,29 +192,42 @@ REGISTRY_LOCK = threading.Lock()
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     cfg = settings or get_settings()
+    _load_persisted_audits(cfg)
     app = FastAPI(
-        title="Autonomous Repository Bug-Auditor & Verified Patch Agent",
-        version="1.1.0",
+        title="BugAuditor — Local Repository Bug-Auditor & Patch Verifier",
+        version="1.2.0",
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=cfg.cors_origin_list + ["*"],
-        allow_credentials=True,
+        allow_origins=cfg.cors_origin_list,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
     @app.get("/api/health")
     def health_check() -> Dict[str, Any]:
-        docker_ok = DockerRunner(cfg).is_daemon_available()
+        runner = DockerRunner(cfg)
+        docker_ok = runner.is_daemon_available()
+        image_present = runner.is_sandbox_image_present() if docker_ok else False
+        fallback_enabled = bool(cfg.allow_local_sandbox_fallback)
         key_ok = True
         try:
             ModelRouter(cfg).ensure_api_key()
         except Exception:
             key_ok = False
+        sandbox_mode = (
+            "docker"
+            if docker_ok
+            else ("local_fallback" if fallback_enabled else "unavailable")
+        )
         return {
             "status": "ok",
+            "docker_daemon": docker_ok,
             "docker_available": docker_ok,
+            "sandbox_image_present": image_present,
+            "local_fallback_enabled": fallback_enabled,
+            "sandbox_mode": sandbox_mode,
             "api_key_configured": key_ok,
             "scout_model": cfg.scout_model,
             "reasoning_model": cfg.reasoning_model,
@@ -213,7 +256,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             orchestrator = AuditAgentOrchestrator(
                 settings=cfg,
                 emit_event=record.publish,
-                is_cancelled=lambda: record.cancelled,
+                is_cancelled=record.is_cancelled,
             )
             try:
                 final_state = orchestrator.run_audit(
@@ -225,23 +268,21 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     run_hypothesis=record.run_hypothesis,
                 )
                 if final_state.get("bundle_patch"):
-                    record.bundle_patch = str(final_state["bundle_patch"])
+                    record.set_bundle_patch(str(final_state["bundle_patch"]))
                 if final_state.get("token_usage"):
-                    record.token_usage = dict(final_state["token_usage"])
+                    record.set_token_usage(dict(final_state["token_usage"]))
 
-                if record.cancelled:
-                    record.status = "cancelled"
+                if record.is_cancelled() or final_state.get("status") == "cancelled":
+                    record.set_status("cancelled")
                 elif final_state.get("status") == "failed":
-                    record.status = "failed"
-                    record.error = str(final_state.get("error", ""))
+                    record.set_status("failed")
+                    record.set_error(str(final_state.get("error", "")))
                 else:
-                    record.status = "completed"
-                    for st in record.stages:
-                        if st["status"] == "active":
-                            st["status"] = "completed"
+                    record.set_status("completed")
+                    record.finalize_active_stages()
             except Exception as exc:
-                record.status = "failed"
-                record.error = str(exc)
+                record.set_status("failed")
+                record.set_error(str(exc))
                 record.publish(
                     "log",
                     {
@@ -252,7 +293,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     },
                 )
             finally:
-                record.finished_at = time.time()
+                record.mark_finished()
                 _persist_audit_report(cfg, record)
                 record.publish("complete", record.to_public_dict())
                 record.close_subscribers()
@@ -287,16 +328,19 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.post("/api/audits/{audit_id}/cancel")
     def cancel_audit(audit_id: str) -> Dict[str, str]:
         record = _get_record_or_404(audit_id)
-        record.cancelled = True
-        record.publish(
-            "log",
-            {
-                "level": "warn",
-                "stage": "control",
-                "message": "Cancellation requested; stopping after current step...",
-                "timestamp": time.time(),
-            },
-        )
+        with record.lock:
+            already_cancelled = record.cancelled
+            record.cancelled = True
+        if not already_cancelled:
+            record.publish(
+                "log",
+                {
+                    "level": "warn",
+                    "stage": "control",
+                    "message": "Cancellation requested; stopping after current step...",
+                    "timestamp": time.time(),
+                },
+            )
         return {"audit_id": audit_id, "status": "cancelling"}
 
     @app.get("/api/audits/{audit_id}/events")
@@ -423,6 +467,57 @@ def _get_bug_or_404(audit_id: str, bug_id: str) -> Dict[str, Any]:
         if b.get("bug_id") == bug_id:
             return b
     raise HTTPException(status_code=404, detail=f"Bug '{bug_id}' not found in audit '{audit_id}'.")
+
+
+def _load_persisted_audits(cfg: Settings) -> int:
+    """Reload valid `audit_report.json` files from `WORKSPACE_ROOT` into `AUDIT_RUNS`."""
+    ws_root = cfg.ensure_workspace_root()
+    loaded = 0
+    for report_file in sorted(ws_root.glob("*/audit_report.json")):
+        try:
+            raw = json.loads(report_file.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, dict):
+                continue
+            audit_id = str(raw.get("audit_id") or report_file.parent.name).strip()
+            repo_source = str(raw.get("repo_source") or "").strip()
+            if not audit_id or not repo_source:
+                continue
+
+            bundle_file = report_file.parent / "audit_bundle.patch"
+            bundle_text = (
+                bundle_file.read_text(encoding="utf-8", errors="replace")
+                if bundle_file.is_file()
+                else ""
+            )
+
+            rec = AuditRunRecord(
+                audit_id=audit_id,
+                repo_source=repo_source,
+                branch=raw.get("branch"),
+                commit_hash=raw.get("commit_hash"),
+                max_bugs=int(raw.get("max_bugs") or 2),
+                run_hypothesis=bool(raw.get("run_hypothesis", True)),
+                max_session_tokens=int(
+                    (raw.get("token_usage") or {}).get("max_tokens")
+                    or cfg.max_session_tokens
+                ),
+                status=str(raw.get("status") or "completed"),
+                created_at=float(raw.get("created_at") or report_file.stat().st_mtime),
+                finished_at=raw.get("finished_at"),
+                error=str(raw.get("error") or ""),
+                stages=list(raw.get("stages") or [dict(s) for s in DEFAULT_STAGES]),
+                logs=list(raw.get("logs") or []),
+                bugs=list(raw.get("bugs") or []),
+                bundle_patch=bundle_text,
+                token_usage=dict(raw.get("token_usage") or {}),
+            )
+            with REGISTRY_LOCK:
+                if audit_id not in AUDIT_RUNS:
+                    AUDIT_RUNS[audit_id] = rec
+                    loaded += 1
+        except Exception:
+            continue
+    return loaded
 
 
 def _persist_audit_report(cfg: Settings, record: AuditRunRecord) -> None:
