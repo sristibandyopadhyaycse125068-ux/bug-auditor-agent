@@ -42,6 +42,13 @@ class WindowRequest(BaseModel):
 class ScoutTriagePlan(BaseModel):
     """Output of the Fast Scout Model selecting bounded file windows and search queries."""
 
+    worth_deep_audit: bool = Field(
+        default=True,
+        description=(
+            "Set False ONLY if the file is trivial boilerplate/constants/re-exports with "
+            "no meaningful business logic, branching, or risk worth deep-reasoning inspection"
+        ),
+    )
     windows: List[WindowRequest] = Field(
         default_factory=list,
         max_length=6,

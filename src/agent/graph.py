@@ -4,17 +4,28 @@ import ast
 import difflib
 import hashlib
 import logging
+import shutil
 import subprocess
+import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, TypedDict
 
-from git import Repo
+from docker.errors import DockerException
+from git import GitCommandError, InvalidGitRepositoryError, Repo
 from langgraph.graph import END, StateGraph
 
-from src.agent.models import BudgetExceededError, ModelRouter, SessionTokenTracker
+from src.agent.models import (
+    AuditCancelledError,
+    BudgetExceededError,
+    ModelConfigurationError,
+    ModelRouter,
+    SessionTokenTracker,
+    is_transient_gemini_error,
+)
 from src.agent.prompts import (
     AUDITOR_SYSTEM_PROMPT,
     CRITIC_SYSTEM_PROMPT,
@@ -42,7 +53,11 @@ from src.analysis.git_hotspots import (
 from src.analysis.static_scan import RankedTarget, rank_target_files, run_static_triage
 from src.config import Settings, get_settings
 from src.sandbox.bootstrapper import AutoBootstrapper, BaselineResult, parse_pytest_output
-from src.sandbox.docker_runner import DockerRunner, ServiceNetworkContext
+from src.sandbox.docker_runner import (
+    DockerRunner,
+    SandboxUnavailableError,
+    ServiceNetworkContext,
+)
 from src.sandbox.tracer import ExecutionTrace, ExecutionTracer
 from src.sandbox.verifier import (
     BidirectionalVerifier,
@@ -94,6 +109,7 @@ class AuditGraphState(TypedDict, total=False):
     recent_git_summary: str
     ranked_targets: List[RankedTarget]
     current_target_idx: int
+    pending_candidates: List[Dict[str, Any]]
 
     current_hypothesis: Optional[BugHypothesis]
     repro_test_relpath: str
@@ -111,8 +127,55 @@ class AuditGraphState(TypedDict, total=False):
     verified_bugs: List[VerifiedBugReport]
     bundle_patch: str
     token_usage: Dict[str, Any]
+    error_category: str
     status: str
     error: str
+
+
+def classify_audit_error(exc: BaseException) -> str:
+    """
+    Classify pipeline exceptions into explicit categories so infrastructure,
+    invalid-repo, and model failures are never silently downgraded to target skips.
+    """
+    if isinstance(exc, AuditCancelledError):
+        return "cancelled"
+    if isinstance(exc, BudgetExceededError):
+        return "token_budget_stop"
+    if isinstance(exc, (SandboxUnavailableError, DockerException)):
+        return "infrastructure_error"
+    if isinstance(exc, (InvalidGitRepositoryError, GitCommandError)):
+        return "invalid_repo"
+    if isinstance(exc, ModelConfigurationError) or is_transient_gemini_error(exc):
+        return "model_error"
+    msg = str(exc).lower()
+    if any(
+        k in msg
+        for k in (
+            "docker",
+            "sandbox",
+            "container",
+            "iptables",
+            "network",
+            "npipe",
+            "permission denied",
+        )
+    ):
+        return "infrastructure_error"
+    if any(
+        k in msg
+        for k in (
+            "api key",
+            "gemini",
+            "google_api_key",
+            "structured output",
+            "model",
+            "genai",
+        )
+    ):
+        return "model_error"
+    if any(k in msg for k in ("clone", "repository", "git ", "not a git", "does not exist")):
+        return "invalid_repo"
+    return "target_analysis_error"
 
 
 EventCallback = Callable[[str, Dict[str, Any]], None]
@@ -296,8 +359,8 @@ def apply_and_commit_verified_patch(
 class AuditAgentOrchestrator:
     """
     4-Stage Neuro-Symbolic LangGraph Orchestrator:
-      Stage 1: Map & Bootstrap (AST + Specs + Multi-Service Internal Network)
-      Stage 2: Audit & Reproduce (Wrong-Spec Auditing + Fail-First + Indirect Injection Defense)
+      Stage 1: Map & Bootstrap (Parallel AST/Git/Static Triage + Commit-Hash Caching)
+      Stage 2: Audit & Reproduce (Concurrent Workers + Scout Filter + Fail-First Gate)
       Stage 3: Localize & Patch (SBFL + Diff Deduplication + Global Token Budget)
       Stage 4: Verify & Judge (unidiff + Repeat Stability + Critic + Sequential Branch Commit)
     """
@@ -332,6 +395,9 @@ class AuditAgentOrchestrator:
                 "timestamp": time.time(),
             },
         )
+
+    def _log_retry(self, message: str) -> None:
+        self._log("warn", message, "retry")
 
     def _emit_token_usage(self, snapshot: Optional[Dict[str, Any]] = None) -> None:
         snap = snapshot or self._token_tracker.snapshot()
@@ -426,6 +492,7 @@ class AuditAgentOrchestrator:
             "max_bugs": max_bugs,
             "run_hypothesis": run_hypothesis,
             "current_target_idx": 0,
+            "pending_candidates": [],
             "verified_bugs": [],
             "bundle_patch": "",
             "tried_diff_hashes": [],
@@ -458,6 +525,7 @@ class AuditAgentOrchestrator:
         if self.is_cancelled():
             return {"status": "cancelled", "error": "Audit cancelled by user."}
 
+        stage_start = time.monotonic()
         self._stage(1, "Repo Map & Env Setup", "active", "Cloning repository and indexing AST...")
         audit_id = state["audit_id"]
         ws_root = self.settings.ensure_workspace_root()
@@ -480,22 +548,57 @@ class AuditAgentOrchestrator:
                 "map",
             )
 
-            # Tree-sitter AST, call graph & semantic spec extraction
-            index = CodebaseIndex(repo_path)
-            index_stats = index.build()
-            self._active_index = index
-            repo_map = index.get_repo_map(max_symbols=120)
-            self._log(
-                "info",
-                f"Tree-sitter indexed {index_stats['files_indexed']} files, "
-                f"{index_stats['symbols_indexed']} symbols, {index_stats['call_edges']} call edges.",
-                "map",
-            )
+            # Commit-hash cache key (disabled for uncommitted local snapshots)
+            head_sha = prep["head_sha"]
+            cache_dir = ws_root / ".cache"
+            use_cache = bool(head_sha and head_sha != "uncommitted")
+            if use_cache:
+                repo_key = hashlib.sha256(
+                    f"{state['repo_source']}::{head_sha}".encode("utf-8")
+                ).hexdigest()[:16]
+                ast_cache_db = cache_dir / f"{repo_key}_ast.sqlite"
+                static_cache_file = cache_dir / f"{repo_key}_static.json"
+            else:
+                ast_cache_db = None
+                static_cache_file = None
 
-            # Git churn + Static triage capped at MAX_AUDIT_FILES
-            hotspots = analyze_git_hotspots(repo_path, commit_limit=20)
-            recent_git = get_recent_diff_summary(repo_path, commit_count=5)
-            static_res = run_static_triage(repo_path)
+            # Copy cached AST SQLite DB into this audit's folder so writes stay isolated
+            audit_ast_db = ws_root / audit_id / "ast_index.sqlite"
+            ast_cache_hit = False
+            if ast_cache_db is not None and ast_cache_db.is_file():
+                audit_ast_db.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ast_cache_db, audit_ast_db)
+                ast_cache_hit = True
+
+            index = CodebaseIndex(repo_path, db_path=audit_ast_db)
+            self._active_index = index
+
+            def _build_or_load_ast() -> tuple[Dict[str, Any], bool]:
+                if ast_cache_hit and index.load_from_cache():
+                    return index.stats(), True
+                stats = index.build()
+                if ast_cache_db is not None:
+                    try:
+                        ast_cache_db.parent.mkdir(parents=True, exist_ok=True)
+                        index.conn.commit()
+                        shutil.copy2(audit_ast_db, ast_cache_db)
+                    except OSError:
+                        pass
+                return stats, False
+
+            # Run Tree-sitter indexing, Git churn, and Ruff/Semgrep concurrently!
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_ast = pool.submit(_build_or_load_ast)
+                f_hotspots = pool.submit(analyze_git_hotspots, repo_path, 20)
+                f_git_diff = pool.submit(get_recent_diff_summary, repo_path, 5)
+                f_static = pool.submit(run_static_triage, repo_path, static_cache_file)
+
+                index_stats, ast_cached = f_ast.result()
+                hotspots = f_hotspots.result()
+                recent_git = f_git_diff.result()
+                static_res = f_static.result()
+
+            repo_map = index.get_repo_map(max_symbols=120)
             file_budget = min(
                 self.settings.max_audit_files, self.settings.max_hotspots_per_audit
             )
@@ -505,10 +608,13 @@ class AuditAgentOrchestrator:
                 static_findings=static_res["findings"],
                 limit=file_budget,
             )
+            map_elapsed = round(time.monotonic() - stage_start, 2)
+            cache_note = " [cache hit]" if (ast_cached or static_res.get("cached")) else ""
             self._log(
                 "info",
-                f"Static triage: {static_res['ruff_count']} Ruff, {static_res['semgrep_count']} Semgrep findings; "
-                f"ranked {len(ranked)} target file(s) (budget MAX_AUDIT_FILES={file_budget}).",
+                f"[map] done in {map_elapsed}s{cache_note} — {index_stats['files_indexed']} files, "
+                f"{index_stats['symbols_indexed']} symbols, {static_res['ruff_count']} Ruff, "
+                f"{static_res['semgrep_count']} Semgrep; ranked {len(ranked)} target(s).",
                 "map",
             )
 
@@ -523,8 +629,15 @@ class AuditAgentOrchestrator:
                     "ranked_targets": [],
                 }
 
-            # Docker sandbox bootstrap + multi-service internal bridge + baseline health check
-            self._log("info", "Bootstrapping isolated Docker sandbox & companion services...", "bootstrap")
+            boot_start = time.monotonic()
+            if self.docker.is_local_fallback_active():
+                self._log(
+                    "info",
+                    "[sandbox] Docker offline — running in local temp-dir fallback mode (trusted repos only).",
+                    "bootstrap",
+                )
+            else:
+                self._log("info", "Bootstrapping isolated Docker sandbox & companion services...", "bootstrap")
             (
                 audit_image,
                 plan,
@@ -552,9 +665,10 @@ class AuditAgentOrchestrator:
                     "bootstrap",
                 )
 
+            boot_elapsed = round(time.monotonic() - boot_start, 2)
             self._log(
                 "success" if baseline.failed == 0 else "warn",
-                f"Baseline health check ({plan.ecosystem}): {baseline.passed} passed, "
+                f"[bootstrap] done in {boot_elapsed}s ({plan.ecosystem}): {baseline.passed} passed, "
                 f"{baseline.failed} failed, {baseline.skipped} skipped.",
                 "bootstrap",
             )
@@ -581,12 +695,14 @@ class AuditAgentOrchestrator:
                 "recent_git_summary": recent_git,
                 "ranked_targets": ranked,
                 "current_target_idx": 0,
+                "pending_candidates": [],
             }
         except Exception as exc:
-            logger.exception("Stage 1 failed")
-            self._log("error", f"Stage 1 error: {exc}", "map")
-            self._stage(1, "Repo Map & Env Setup", "failed", str(exc))
-            return {"status": "failed", "error": str(exc)}
+            category = classify_audit_error(exc)
+            logger.exception("Stage 1 failed (%s)", category)
+            self._log("error", f"[{category}] Stage 1 error: {exc}", "map")
+            self._stage(1, "Repo Map & Env Setup", "failed", f"[{category}] {exc}")
+            return {"status": "failed", "error_category": category, "error": f"[{category}] {exc}"}
 
     def _route_after_bootstrap(self, state: AuditGraphState) -> str:
         if state.get("status") in ("failed", "cancelled", "completed"):
@@ -596,8 +712,237 @@ class AuditAgentOrchestrator:
         return "audit"
 
     # ------------------------------------------------------------------
-    # STAGE 2: AUDIT & REPRODUCE
+    # STAGE 2: AUDIT & REPRODUCE (CONCURRENT BATCHES + SCOUT PRE-FILTER)
     # ------------------------------------------------------------------
+    def _audit_single_target(
+        self,
+        target: RankedTarget,
+        state: AuditGraphState,
+        all_public_eps: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Audit one ranked file in isolation (Scout -> Reasoning -> Fail-First Probe)."""
+        if self.is_cancelled() or self._token_tracker.is_budget_exceeded():
+            return None
+
+        t0 = time.monotonic()
+        repo_path = Path(state["repo_path"])
+        index = self._active_index
+        assert index is not None
+
+        file_syms = index.get_file_symbols(target.file_path)
+        findings_txt = "\n".join(
+            f"- [{f.tool}/{f.severity}] L{f.line} {f.rule_id}: {f.message}"
+            for f in target.findings[:15]
+        ) or "(None)"
+        sym_txt = "\n".join(
+            f"- {'PUB' if s['is_public'] else 'INT'} {s['kind']} {s['qualified_name']} (L{s['start_line']}-L{s['end_line']}): {s['signature']}"
+            for s in file_syms[:35]
+        ) or "(No symbols extracted)"
+
+        scout_prompt = (
+            f"Target File: {target.file_path}\n"
+            f"Reasons Ranked: {', '.join(target.reasons)}\n\n"
+            f"Static Findings:\n{wrap_untrusted_repo_data('static_findings', findings_txt)}\n\n"
+            f"File Symbols:\n{wrap_untrusted_repo_data('file_symbols', sym_txt)}\n\n"
+            f"Recent Repo Commits:\n{wrap_untrusted_repo_data('git_log', state.get('recent_git_summary', ''))}\n\n"
+            f"Select up to 6 code windows (max {self.settings.max_file_window_lines} lines each) to inspect."
+        )
+        plan: ScoutTriagePlan = self.router.invoke_structured(
+            role="scout",
+            schema=ScoutTriagePlan,
+            messages=[("system", SCOUT_SYSTEM_PROMPT), ("human", scout_prompt)],
+            token_tracker=self._token_tracker,
+            on_token_update=self._emit_token_usage,
+            on_retry=self._log_retry,
+            is_cancelled=self.is_cancelled,
+        )
+
+        # Skip Deep Reasoning model call on files with zero findings when Scout confirms trivial
+        if not target.findings and not plan.worth_deep_audit:
+            elapsed = round(time.monotonic() - t0, 2)
+            self._log(
+                "info",
+                f"[audit] {target.file_path} skipped deep reasoning (0 findings, trivial) in {elapsed}s",
+                "audit",
+            )
+            return None
+
+        windows_to_read = list(plan.windows)
+        if not windows_to_read:
+            windows_to_read.append(
+                WindowRequest(
+                    file_path=target.file_path,
+                    start_line=1,
+                    end_line=self.settings.max_file_window_lines,
+                )
+            )
+
+        window_snippets: List[str] = []
+        for win in windows_to_read[:6]:
+            try:
+                res = read_file_window(
+                    repo_path,
+                    win.file_path,
+                    win.start_line,
+                    win.end_line,
+                    max_lines=self.settings.max_file_window_lines,
+                )
+                window_snippets.append(
+                    f"### {res.file_path} (L{res.start_line}-L{res.end_line} of {res.total_lines})\n"
+                    + wrap_untrusted_repo_data(
+                        f"{res.file_path}:L{res.start_line}-L{res.end_line}",
+                        res.content,
+                    )
+                )
+            except Exception as exc:
+                self._log("warn", f"Skipped window {win.file_path}: {exc}", "audit")
+
+        search_snippets: List[str] = []
+        for q in plan.search_queries[:3]:
+            hits = search_code(repo_path, q, max_results=12)
+            if hits:
+                lines = [f"  {h.file_path}:{h.line}: {h.text}" for h in hits]
+                search_snippets.append(
+                    f"Search `{q}`:\n"
+                    + wrap_untrusted_repo_data("ripgrep_hits", "\n".join(lines))
+                )
+
+        public_eps = index.get_public_entrypoints(file_filter=[target.file_path], limit=12)
+        cg_lines: List[str] = []
+        for ep in public_eps[:5]:
+            nb = index.get_symbol_neighborhood(ep["name"])
+            callers = ", ".join(f"{c['caller_file']}:{c['line']}" for c in nb["callers"][:4]) or "none"
+            callees = ", ".join(c["callee_name"] for c in nb["callees"][:6]) or "none"
+            cg_lines.append(f"- {ep['qualified_name']} -> callers: [{callers}] | callees: [{callees}]")
+
+        semantic_spec = index.get_semantic_spec_context(target.file_path)
+
+        hyp_note = (
+            "You may also use `hypothesis` (`@given(...)`) to expose edge-case/boundary failures where helpful."
+            if state.get("run_hypothesis", True)
+            else "Write deterministic `pytest` test cases."
+        )
+
+        auditor_prompt = (
+            f"Target File: {target.file_path}\n"
+            f"Scout Triage Notes: {wrap_untrusted_repo_data('scout_notes', plan.triage_notes)}\n\n"
+            "Available Public Entrypoints in this File:\n"
+            + wrap_untrusted_repo_data(
+                "public_entrypoints",
+                "\n".join(f"- {ep['qualified_name']} ({ep['signature']})" for ep in public_eps)
+                or "(check repo map)",
+            )
+            + "\n\nDocumented Intent & Semantic Specs (Docstrings, Contracts, Route Schemas, README):\n"
+            + wrap_untrusted_repo_data("semantic_spec", semantic_spec)
+            + "\n\nCall-Graph Neighborhood:\n"
+            + wrap_untrusted_repo_data("call_graph", "\n".join(cg_lines) or "(none)")
+            + "\n\nRepository Map Excerpt:\n"
+            + wrap_untrusted_repo_data("repo_map", state.get("repo_map", "")[:3000])
+            + "\n\nStatic Findings:\n"
+            + wrap_untrusted_repo_data("static_findings", findings_txt)
+            + "\n\nBounded Source Windows (<=150 lines each):\n"
+            + "\n\n".join(window_snippets)
+            + ("\n\nRipgrep Search Results:\n" + "\n".join(search_snippets) if search_snippets else "")
+            + f"\n\n{hyp_note}\n"
+            "Compare documented intent against actual implementation behavior, identify ONE real bug "
+            "(crash OR silent wrong-spec/authorization flaw), and write `test_audit_repro.py` invoking a PUBLIC entrypoint. "
+            "If no genuine bug exists in these windows, set `found_bug=False`."
+        )
+
+        hyp: BugHypothesis = self.router.invoke_structured(
+            role="reasoning",
+            schema=BugHypothesis,
+            messages=[("system", AUDITOR_SYSTEM_PROMPT), ("human", auditor_prompt)],
+            token_tracker=self._token_tracker,
+            on_token_update=self._emit_token_usage,
+            on_retry=self._log_retry,
+            is_cancelled=self.is_cancelled,
+        )
+
+        elapsed = round(time.monotonic() - t0, 2)
+        if not hyp.found_bug:
+            self._log("info", f"[audit] {target.file_path} done in {elapsed}s (no bug found).", "audit")
+            return None
+
+        gate_ok, gate_err = check_public_entrypoint_gate(
+            hyp.repro_test_code, hyp.target_symbol, all_public_eps
+        )
+        if not gate_ok:
+            self._log(
+                "warn",
+                f"[audit] {target.file_path} done in {elapsed}s — Public Entry-Point Gate rejected '{hyp.title}': {gate_err}",
+                "audit",
+            )
+            return None
+
+        check_flakiness = hyp.suspected_concurrency or is_suspected_concurrency_bug(
+            hyp.title, hyp.summary, hyp.root_cause_hypothesis, hyp.repro_test_code
+        )
+
+        # Isolate Fail-First probe in temp copy so concurrent workers never collide
+        repro_rel = "test_audit_repro.py"
+        probe_exit = self._run_isolated_fail_first(
+            repo_path=repo_path,
+            audit_image=state["audit_image"],
+            repro_rel=repro_rel,
+            repro_code=hyp.repro_test_code,
+            check_flakiness=check_flakiness,
+        )
+        elapsed = round(time.monotonic() - t0, 2)
+        if probe_exit != 1:
+            self._log(
+                "warn",
+                f"[audit] {target.file_path} done in {elapsed}s — Fail-First Gate discarded '{hyp.title}' (exit={probe_exit}).",
+                "audit",
+            )
+            return None
+
+        flaky_tag = " [Concurrency 5x Repeat]" if check_flakiness else ""
+        self._log(
+            "success",
+            f"[audit] {target.file_path} done in {elapsed}s — Fail-First confirmed '{hyp.title}' ({hyp.severity}) via `{hyp.target_symbol}`{flaky_tag}!",
+            "audit",
+        )
+        return {
+            "hypothesis": hyp,
+            "repro_test_relpath": repro_rel,
+            "repro_test_code": hyp.repro_test_code,
+            "check_flakiness": check_flakiness,
+        }
+
+    def _run_isolated_fail_first(
+        self,
+        repo_path: Path,
+        audit_image: str,
+        repro_rel: str,
+        repro_code: str,
+        check_flakiness: bool,
+    ) -> int:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="audit_verify_probe_"))
+        probe_dir = tmp_dir / "repo"
+        try:
+            shutil.copytree(
+                repo_path.resolve(),
+                probe_dir,
+                ignore=shutil.ignore_patterns(
+                    ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".env", ".env.*"
+                ),
+            )
+            (probe_dir / repro_rel).write_text(repro_code, encoding="utf-8")
+            cmd = f"python -m pytest {repro_rel} -v --tb=short"
+            if check_flakiness:
+                cmd = f"{cmd} --count={self.settings.flakiness_repeat_count}"
+            res = self.docker.run_offline_command(
+                image_tag=audit_image,
+                repo_path=probe_dir,
+                command=cmd,
+                network_name=self._service_ctx.network_name if self._service_ctx else None,
+                extra_env=self._service_ctx.service_env if self._service_ctx else None,
+            )
+            return res.exit_code
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     def _node_audit_and_reproduce(self, state: AuditGraphState) -> Dict[str, Any]:
         if self.is_cancelled():
             return {"status": "cancelled", "error": "Audit cancelled by user."}
@@ -615,233 +960,158 @@ class AuditAgentOrchestrator:
         idx = state.get("current_target_idx", 0)
         verified = state.get("verified_bugs") or []
         max_bugs = state.get("max_bugs", 2)
+        pending = list(state.get("pending_candidates") or [])
+        repo_path = Path(state["repo_path"])
 
-        if len(verified) >= max_bugs or idx >= len(ranked):
-            self._stage(2, "Bug Hunting & Fail-First Proof", "completed", f"Audited {idx} target(s)")
+        if len(verified) >= max_bugs:
+            self._stage(2, "Bug Hunting & Fail-First Proof", "completed", f"Verified {len(verified)} bug(s)")
             return {"status": "completed"}
 
-        target = ranked[idx]
-        repo_path = Path(state["repo_path"])
-        index = self._active_index
-        assert index is not None
-
-        self._stage(
-            2,
-            "Bug Hunting & Fail-First Proof",
-            "active",
-            f"Auditing target {idx + 1}/{len(ranked)}: {target.file_path}",
-            {"target_file": target.file_path, "score": target.score},
-        )
-        self._log("info", f"Auditing target [{idx + 1}/{len(ranked)}]: {target.file_path} (score={target.score})", "audit")
-
-        try:
-            file_syms = index.get_file_symbols(target.file_path)
-            findings_txt = "\n".join(
-                f"- [{f.tool}/{f.severity}] L{f.line} {f.rule_id}: {f.message}"
-                for f in target.findings[:15]
-            ) or "(None)"
-            sym_txt = "\n".join(
-                f"- {'PUB' if s['is_public'] else 'INT'} {s['kind']} {s['qualified_name']} (L{s['start_line']}-L{s['end_line']}): {s['signature']}"
-                for s in file_syms[:35]
-            ) or "(No symbols extracted)"
-
-            scout_prompt = (
-                f"Target File: {target.file_path}\n"
-                f"Reasons Ranked: {', '.join(target.reasons)}\n\n"
-                f"Static Findings:\n{wrap_untrusted_repo_data('static_findings', findings_txt)}\n\n"
-                f"File Symbols:\n{wrap_untrusted_repo_data('file_symbols', sym_txt)}\n\n"
-                f"Recent Repo Commits:\n{wrap_untrusted_repo_data('git_log', state.get('recent_git_summary', ''))}\n\n"
-                f"Select up to 6 code windows (max {self.settings.max_file_window_lines} lines each) to inspect."
-            )
-            plan: ScoutTriagePlan = self.router.invoke_structured(
-                role="scout",
-                schema=ScoutTriagePlan,
-                messages=[("system", SCOUT_SYSTEM_PROMPT), ("human", scout_prompt)],
-                token_tracker=self._token_tracker,
-                on_token_update=self._emit_token_usage,
-            )
-
-            windows_to_read = list(plan.windows)
-            if not windows_to_read:
-                windows_to_read.append(
-                    WindowRequest(
-                        file_path=target.file_path,
-                        start_line=1,
-                        end_line=self.settings.max_file_window_lines,
-                    )
-                )
-
-            window_snippets: List[str] = []
-            for win in windows_to_read[:6]:
-                try:
-                    res = read_file_window(
-                        repo_path,
-                        win.file_path,
-                        win.start_line,
-                        win.end_line,
-                        max_lines=self.settings.max_file_window_lines,
-                    )
-                    window_snippets.append(
-                        f"### {res.file_path} (L{res.start_line}-L{res.end_line} of {res.total_lines})\n"
-                        + wrap_untrusted_repo_data(
-                            f"{res.file_path}:L{res.start_line}-L{res.end_line}",
-                            res.content,
-                        )
-                    )
-                except Exception as exc:
-                    self._log("warn", f"Skipped window {win.file_path}: {exc}", "audit")
-
-            search_snippets: List[str] = []
-            for q in plan.search_queries[:3]:
-                hits = search_code(repo_path, q, max_results=12)
-                if hits:
-                    lines = [f"  {h.file_path}:{h.line}: {h.text}" for h in hits]
-                    search_snippets.append(
-                        f"Search `{q}`:\n"
-                        + wrap_untrusted_repo_data("ripgrep_hits", "\n".join(lines))
-                    )
-
-            public_eps = index.get_public_entrypoints(file_filter=[target.file_path], limit=12)
-            all_public_eps = index.get_public_entrypoints(limit=80)
-            cg_lines: List[str] = []
-            for ep in public_eps[:5]:
-                nb = index.get_symbol_neighborhood(ep["name"])
-                callers = ", ".join(f"{c['caller_file']}:{c['line']}" for c in nb["callers"][:4]) or "none"
-                callees = ", ".join(c["callee_name"] for c in nb["callees"][:6]) or "none"
-                cg_lines.append(f"- {ep['qualified_name']} -> callers: [{callers}] | callees: [{callees}]")
-
-            semantic_spec = index.get_semantic_spec_context(target.file_path)
-
-            hyp_note = (
-                "You may also use `hypothesis` (`@given(...)`) to expose edge-case/boundary failures where helpful."
-                if state.get("run_hypothesis", True)
-                else "Write deterministic `pytest` test cases."
-            )
-
-            auditor_prompt = (
-                f"Target File: {target.file_path}\n"
-                f"Scout Triage Notes: {wrap_untrusted_repo_data('scout_notes', plan.triage_notes)}\n\n"
-                "Available Public Entrypoints in this File:\n"
-                + wrap_untrusted_repo_data(
-                    "public_entrypoints",
-                    "\n".join(f"- {ep['qualified_name']} ({ep['signature']})" for ep in public_eps)
-                    or "(check repo map)",
-                )
-                + "\n\nDocumented Intent & Semantic Specs (Docstrings, Contracts, Route Schemas, README):\n"
-                + wrap_untrusted_repo_data("semantic_spec", semantic_spec)
-                + "\n\nCall-Graph Neighborhood:\n"
-                + wrap_untrusted_repo_data("call_graph", "\n".join(cg_lines) or "(none)")
-                + "\n\nRepository Map Excerpt:\n"
-                + wrap_untrusted_repo_data("repo_map", state.get("repo_map", "")[:3000])
-                + "\n\nStatic Findings:\n"
-                + wrap_untrusted_repo_data("static_findings", findings_txt)
-                + "\n\nBounded Source Windows (<=150 lines each):\n"
-                + "\n\n".join(window_snippets)
-                + ("\n\nRipgrep Search Results:\n" + "\n".join(search_snippets) if search_snippets else "")
-                + f"\n\n{hyp_note}\n"
-                "Compare documented intent against actual implementation behavior, identify ONE real bug "
-                "(crash OR silent wrong-spec/authorization flaw), and write `test_audit_repro.py` invoking a PUBLIC entrypoint. "
-                "If no genuine bug exists in these windows, set `found_bug=False`."
-            )
-
-            hyp: BugHypothesis = self.router.invoke_structured(
-                role="reasoning",
-                schema=BugHypothesis,
-                messages=[("system", AUDITOR_SYSTEM_PROMPT), ("human", auditor_prompt)],
-                token_tracker=self._token_tracker,
-                on_token_update=self._emit_token_usage,
-            )
-
-            if not hyp.found_bug:
-                self._log("info", f"No concrete bug found in {target.file_path}; advancing.", "audit")
-                return {
-                    "current_hypothesis": None,
-                    "current_target_idx": idx + 1,
-                    "retry_count": 0,
-                    "tried_diff_hashes": [],
-                    "rejection_feedback": "",
-                }
-
-            gate_ok, gate_err = check_public_entrypoint_gate(
-                hyp.repro_test_code, hyp.target_symbol, all_public_eps
-            )
-            if not gate_ok:
-                self._log("warn", f"Public Entry-Point Gate rejected hypothesis '{hyp.title}': {gate_err}", "audit")
-                return {
-                    "current_hypothesis": None,
-                    "current_target_idx": idx + 1,
-                    "retry_count": 0,
-                    "tried_diff_hashes": [],
-                    "rejection_feedback": "",
-                }
-
-            check_flakiness = hyp.suspected_concurrency or is_suspected_concurrency_bug(
-                hyp.title, hyp.summary, hyp.root_cause_hypothesis, hyp.repro_test_code
-            )
-
-            # Gate B: Fail-First Verification on Unpatched Repo in Sandbox
-            repro_rel = "test_audit_repro.py"
-            repro_file = repo_path / repro_rel
-            repro_file.write_text(hyp.repro_test_code, encoding="utf-8")
-            try:
-                cmd = f"python -m pytest {repro_rel} -v --tb=short"
-                if check_flakiness:
-                    cmd = f"{cmd} --count={self.settings.flakiness_repeat_count}"
-                fail_res = self.docker.run_offline_command(
-                    image_tag=state["audit_image"],
+        # First drain any pre-confirmed candidates (re-validating Fail-First against latest branch)
+        while pending:
+            cand = pending.pop(0)
+            hyp: BugHypothesis = cand["hypothesis"]
+            if verified:
+                ec = self._run_isolated_fail_first(
                     repo_path=repo_path,
-                    command=cmd,
-                    network_name=self._service_ctx.network_name if self._service_ctx else None,
-                    extra_env=self._service_ctx.service_env if self._service_ctx else None,
+                    audit_image=state["audit_image"],
+                    repro_rel=cand["repro_test_relpath"],
+                    repro_code=cand["repro_test_code"],
+                    check_flakiness=cand["check_flakiness"],
                 )
-            finally:
-                if repro_file.exists():
-                    repro_file.unlink()
+                if ec != 1:
+                    self._log(
+                        "info",
+                        f"[audit] Queued candidate '{hyp.title}' already resolved by earlier patch; skipping.",
+                        "audit",
+                    )
+                    continue
 
-            if fail_res.exit_code != 1:
-                self._log(
-                    "warn",
-                    f"Fail-First Gate discarded '{hyp.title}': expected exit_code=1 on unpatched repo, got {fail_res.exit_code}.",
-                    "audit",
-                )
-                return {
-                    "current_hypothesis": None,
-                    "current_target_idx": idx + 1,
-                    "retry_count": 0,
-                    "tried_diff_hashes": [],
-                    "rejection_feedback": "",
-                }
-
-            flaky_tag = " [Concurrency 5x Repeat Mode]" if check_flakiness else ""
-            self._log("success", f"Fail-First proof confirmed for '{hyp.title}' ({hyp.severity}) via `{hyp.target_symbol}`{flaky_tag}!", "audit")
             self._stage(
                 2,
                 "Bug Hunting & Fail-First Proof",
                 "completed",
                 f"Reproduced bug: {hyp.title}",
-                {"bug_title": hyp.title, "severity": hyp.severity, "flaky_mode": check_flakiness},
+                {"bug_title": hyp.title, "severity": hyp.severity, "flaky_mode": cand["check_flakiness"]},
             )
             return {
+                "pending_candidates": pending,
                 "current_hypothesis": hyp,
-                "repro_test_relpath": repro_rel,
-                "repro_test_code": hyp.repro_test_code,
-                "check_flakiness": check_flakiness,
+                "repro_test_relpath": cand["repro_test_relpath"],
+                "repro_test_code": cand["repro_test_code"],
+                "check_flakiness": cand["check_flakiness"],
                 "execution_trace": None,
                 "retry_count": 0,
                 "tried_diff_hashes": [],
                 "rejection_feedback": "",
             }
+
+        if idx >= len(ranked):
+            self._stage(2, "Bug Hunting & Fail-First Proof", "completed", f"Audited {idx} target(s)")
+            return {"status": "completed"}
+
+        index = self._active_index
+        assert index is not None
+        all_public_eps = index.get_public_entrypoints(limit=80)
+
+        batch_size = min(self.settings.max_concurrent_audits, len(ranked) - idx)
+        batch = ranked[idx : idx + batch_size]
+        target_names = ", ".join(t.file_path for t in batch)
+        self._stage(
+            2,
+            "Bug Hunting & Fail-First Proof",
+            "active",
+            f"Auditing batch [{idx + 1}-{idx + len(batch)}/{len(ranked)}]: {target_names}",
+            {"batch_size": len(batch), "targets": [t.file_path for t in batch]},
+        )
+        self._log(
+            "info",
+            f"Auditing {len(batch)} target(s) concurrently [{idx + 1}-{idx + len(batch)}/{len(ranked)}]: {target_names}",
+            "audit",
+        )
+
+        new_candidates: List[Dict[str, Any]] = []
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, len(batch))) as pool:
+                futures = {
+                    pool.submit(self._audit_single_target, t, state, all_public_eps): t
+                    for t in batch
+                }
+                for fut in as_completed(futures):
+                    t_item = futures[fut]
+                    try:
+                        res = fut.result()
+                        if res is not None:
+                            new_candidates.append(res)
+                    except (BudgetExceededError, AuditCancelledError):
+                        raise
+                    except Exception as exc:
+                        category = classify_audit_error(exc)
+                        logger.exception("Audit worker failed on %s (%s)", t_item.file_path, category)
+                        if category in ("infrastructure_error", "model_error", "invalid_repo"):
+                            self._log("error", f"[{category}] {t_item.file_path}: {exc}", "audit")
+                            self._stage(2, "Bug Hunting & Fail-First Proof", "failed", f"[{category}] {exc}")
+                            return {
+                                "status": "failed",
+                                "error_category": category,
+                                "error": f"[{category}] {exc}",
+                                "current_hypothesis": None,
+                            }
+                        self._log(
+                            "warn",
+                            f"[target_analysis_error] {t_item.file_path}: {exc}",
+                            "audit",
+                        )
+        except AuditCancelledError:
+            return {
+                "status": "cancelled",
+                "error_category": "cancelled",
+                "error": "Audit cancelled by user.",
+                "current_hypothesis": None,
+            }
         except BudgetExceededError as exc:
-            self._log("warn", f"{exc} Returning verified bugs found so far.", "budget")
+            self._log("warn", f"[token_budget_stop] {exc} Returning verified bugs found so far.", "budget")
             self._stage(2, "Bug Hunting & Fail-First Proof", "completed", "Session token budget reached")
-            return {"status": "completed", "current_hypothesis": None}
-        except Exception as exc:
-            logger.exception("Stage 2 failed on %s", target.file_path)
-            self._log("warn", f"Audit step error on {target.file_path}: {exc}", "audit")
+            return {
+                "status": "completed",
+                "error_category": "token_budget_stop",
+                "current_hypothesis": None,
+                "current_target_idx": idx + len(batch),
+            }
+
+        next_idx = idx + len(batch)
+        if not new_candidates:
             return {
                 "current_hypothesis": None,
-                "current_target_idx": idx + 1,
+                "current_target_idx": next_idx,
+                "pending_candidates": [],
+                "retry_count": 0,
+                "tried_diff_hashes": [],
+                "rejection_feedback": "",
             }
+
+        first = new_candidates[0]
+        rest = new_candidates[1:]
+        hyp = first["hypothesis"]
+        self._stage(
+            2,
+            "Bug Hunting & Fail-First Proof",
+            "completed",
+            f"Reproduced bug: {hyp.title}",
+            {"bug_title": hyp.title, "severity": hyp.severity, "flaky_mode": first["check_flakiness"]},
+        )
+        return {
+            "current_target_idx": next_idx,
+            "pending_candidates": rest,
+            "current_hypothesis": hyp,
+            "repro_test_relpath": first["repro_test_relpath"],
+            "repro_test_code": first["repro_test_code"],
+            "check_flakiness": first["check_flakiness"],
+            "execution_trace": None,
+            "retry_count": 0,
+            "tried_diff_hashes": [],
+            "rejection_feedback": "",
+        }
 
     def _route_after_audit(self, state: AuditGraphState) -> str:
         if state.get("status") in ("failed", "cancelled", "completed"):
@@ -849,7 +1119,7 @@ class AuditAgentOrchestrator:
         if state.get("current_hypothesis") is not None:
             return "patch"
         ranked = state.get("ranked_targets") or []
-        if state.get("current_target_idx", 0) < len(ranked):
+        if state.get("pending_candidates") or state.get("current_target_idx", 0) < len(ranked):
             return "next_target"
         return "end"
 
@@ -864,6 +1134,7 @@ class AuditAgentOrchestrator:
             self._log("warn", "Global token budget reached before patch synthesis.", "budget")
             return {"status": "completed", "current_hypothesis": None}
 
+        patch_start = time.monotonic()
         hyp = state["current_hypothesis"]
         assert hyp is not None
         repo_path = Path(state["repo_path"])
@@ -881,6 +1152,7 @@ class AuditAgentOrchestrator:
 
         trace = state.get("execution_trace")
         if trace is None:
+            trace_start = time.monotonic()
             repro_file = repo_path / repro_rel
             repro_file.write_text(state["repro_test_code"], encoding="utf-8")
             try:
@@ -896,7 +1168,8 @@ class AuditAgentOrchestrator:
                 )
                 self._log(
                     "info",
-                    f"SBFL identified {len(trace.suspicious_locations)} suspicious line(s).",
+                    f"[trace] done in {round(time.monotonic() - trace_start, 2)}s — "
+                    f"{len(trace.suspicious_locations)} suspicious line(s).",
                     "trace",
                 )
             finally:
@@ -980,6 +1253,8 @@ class AuditAgentOrchestrator:
                 messages=[("system", PATCH_SYSTEM_PROMPT), ("human", patch_prompt)],
                 token_tracker=self._token_tracker,
                 on_token_update=self._emit_token_usage,
+                on_retry=self._log_retry,
+                is_cancelled=self.is_cancelled,
             )
             diff_text = ""
             if candidate.edits:
@@ -1013,13 +1288,20 @@ class AuditAgentOrchestrator:
                 }
 
             tried_hashes.append(diff_hash)
-            self._log("info", f"Synthesized candidate patch ({len(diff_text.splitlines())} diff lines).", "patch")
+            self._log(
+                "info",
+                f"[patch] done in {round(time.monotonic() - patch_start, 2)}s "
+                f"({len(diff_text.splitlines())} diff lines).",
+                "patch",
+            )
             self._stage(3, "Root-Cause & Patching", "completed", "Candidate patch synthesized")
             return {
                 "execution_trace": trace,
                 "candidate_diff": diff_text,
                 "tried_diff_hashes": tried_hashes,
             }
+        except AuditCancelledError:
+            return {"status": "cancelled", "error": "Audit cancelled by user.", "current_hypothesis": None, "candidate_diff": ""}
         except BudgetExceededError as exc:
             self._log("warn", f"{exc} Stopping gracefully.", "budget")
             return {"status": "completed", "current_hypothesis": None, "candidate_diff": ""}
@@ -1049,11 +1331,11 @@ class AuditAgentOrchestrator:
         if self.is_cancelled():
             return {"status": "cancelled", "error": "Audit cancelled by user."}
 
+        verify_start = time.monotonic()
         hyp = state["current_hypothesis"]
         assert hyp is not None
         repo_path = Path(state["repo_path"])
         retry_count = state.get("retry_count", 0)
-        idx = state.get("current_target_idx", 0)
         candidate_diff = state["candidate_diff"]
         trace: ExecutionTrace = state["execution_trace"]  # type: ignore[assignment]
         check_flakiness = bool(state.get("check_flakiness", False))
@@ -1062,7 +1344,7 @@ class AuditAgentOrchestrator:
             4,
             "Bi-Directional Verification & Critic",
             "active",
-            "Running unidiff gate, bi-directional Docker checks, and Diff Critic...",
+            "Running unidiff gate, bi-directional checks, and Diff Critic...",
         )
 
         self._log("info", "Running unidiff anti-cheat gate & bi-directional sandbox verification...", "verify")
@@ -1080,14 +1362,17 @@ class AuditAgentOrchestrator:
         )
 
         if not ver.verified:
-            self._log("warn", f"Verification gate rejected patch: {ver.rejection_reason}", "verify")
+            self._log(
+                "warn",
+                f"[verify] rejected in {round(time.monotonic() - verify_start, 2)}s: {ver.rejection_reason}",
+                "verify",
+            )
             next_retry = retry_count + 1
             if next_retry >= self.settings.max_retries:
                 self._stage(4, "Bi-Directional Verification & Critic", "failed", ver.rejection_reason)
                 return {
                     "verification_result": ver,
                     "current_hypothesis": None,
-                    "current_target_idx": idx + 1,
                     "retry_count": 0,
                     "rejection_feedback": "",
                 }
@@ -1099,7 +1384,7 @@ class AuditAgentOrchestrator:
 
         self._log(
             "success",
-            "Bi-Directional Proof PASSED"
+            f"[verify] done in {round(time.monotonic() - verify_start, 2)}s — Bi-Directional Proof PASSED"
             + (
                 f" ({self.settings.flakiness_repeat_count}/{self.settings.flakiness_repeat_count} stability runs)."
                 if ver.flaky_mode
@@ -1113,6 +1398,7 @@ class AuditAgentOrchestrator:
             self._log("warn", "Global token budget reached before Diff Critic; stopping.", "budget")
             return {"status": "completed", "current_hypothesis": None}
 
+        critic_start = time.monotonic()
         self._log("info", "Submitting passing patch to Second-Model Diff Critic...", "critic")
         critic_prompt = (
             f"Bug Title: {hyp.title}\n"
@@ -1132,7 +1418,11 @@ class AuditAgentOrchestrator:
                 messages=[("system", CRITIC_SYSTEM_PROMPT), ("human", critic_prompt)],
                 token_tracker=self._token_tracker,
                 on_token_update=self._emit_token_usage,
+                on_retry=self._log_retry,
+                is_cancelled=self.is_cancelled,
             )
+        except AuditCancelledError:
+            return {"status": "cancelled", "error": "Audit cancelled by user.", "current_hypothesis": None}
         except BudgetExceededError as exc:
             self._log("warn", f"{exc} Stopping gracefully.", "budget")
             return {"status": "completed", "current_hypothesis": None}
@@ -1142,7 +1432,11 @@ class AuditAgentOrchestrator:
                 f"Diff Critic rejected patch (symptom_patch={review.is_symptom_patch}): "
                 f"{review.rationale} | Required fixes: {review.required_fixes}"
             )
-            self._log("warn", reason, "critic")
+            self._log(
+                "warn",
+                f"[critic] rejected in {round(time.monotonic() - critic_start, 2)}s: {reason}",
+                "critic",
+            )
             next_retry = retry_count + 1
             if next_retry >= self.settings.max_retries:
                 self._stage(4, "Bi-Directional Verification & Critic", "failed", reason)
@@ -1150,7 +1444,6 @@ class AuditAgentOrchestrator:
                     "verification_result": ver,
                     "critic_review": review,
                     "current_hypothesis": None,
-                    "current_target_idx": idx + 1,
                     "retry_count": 0,
                     "rejection_feedback": "",
                 }
@@ -1162,7 +1455,6 @@ class AuditAgentOrchestrator:
             }
 
         # Sequential Patching: commit verified patch onto `audit-verified-branch`
-        # so subsequent bugs are sliced, traced, and patched without merge collisions!
         bundle_patch = state.get("bundle_patch", "")
         updated_baseline: BaselineResult = state["baseline_result"]
         updated_repo_map = state.get("repo_map", "")
@@ -1230,7 +1522,11 @@ class AuditAgentOrchestrator:
         verified_list = list(state.get("verified_bugs") or [])
         verified_list.append(report)
         self.emit_event("bug_verified", asdict(report))
-        self._log("success", f"Verified & Critic-Approved Bug #{len(verified_list)}: {report.title}", "critic")
+        self._log(
+            "success",
+            f"[critic] done in {round(time.monotonic() - critic_start, 2)}s — Verified Bug #{len(verified_list)}: {report.title}",
+            "critic",
+        )
         self._stage(
             4,
             "Bi-Directional Verification & Critic",
@@ -1248,7 +1544,6 @@ class AuditAgentOrchestrator:
             "repo_map": updated_repo_map,
             "execution_trace": None,
             "current_hypothesis": None,
-            "current_target_idx": idx + 1,
             "retry_count": 0,
             "rejection_feedback": "",
         }
@@ -1259,9 +1554,12 @@ class AuditAgentOrchestrator:
         if state.get("current_hypothesis") is None:
             verified = state.get("verified_bugs") or []
             ranked = state.get("ranked_targets") or []
+            has_more = bool(state.get("pending_candidates")) or (
+                state.get("current_target_idx", 0) < len(ranked)
+            )
             if (
                 len(verified) >= state.get("max_bugs", 2)
-                or state.get("current_target_idx", 0) >= len(ranked)
+                or not has_more
                 or self._token_tracker.is_budget_exceeded()
             ):
                 return "end"
